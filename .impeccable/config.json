@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "ai-color-palette",
+        "value": "*",
+        "files": [
+          "src/pages/student/StudentDashboard.tsx"
+        ],
+        "createdAt": "2026-12-20T04:49:46.371Z",
+        "reason": "User-confirmed: design spec mandates neon purple/electric blue/cyan palette for C Study Hub"
+      }
+    ]
+  }
+}
