@@ -11,6 +11,24 @@
         ],
         "createdAt": "2026-12-20T04:49:46.371Z",
         "reason": "User-confirmed: design spec mandates neon purple/electric blue/cyan palette for C Study Hub"
+      },
+      {
+        "rule": "ai-color-palette",
+        "value": "*",
+        "files": [
+          "src/pages/LoginPage.tsx"
+        ],
+        "createdAt": "2026-12-22T12:15:04.205Z",
+        "reason": "User-confirmed: design spec mandates neon purple/electric blue/cyan palette for C Study Hub"
+      },
+      {
+        "rule": "ai-color-palette",
+        "value": "*",
+        "files": [
+          "src/layouts/AppShell.tsx"
+        ],
+        "createdAt": "2026-12-22T12:15:04.512Z",
+        "reason": "User-confirmed: design spec mandates neon purple/electric blue/cyan palette for C Study Hub"
       }
     ]
   }
