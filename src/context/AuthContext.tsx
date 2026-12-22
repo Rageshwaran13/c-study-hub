@@ -1,110 +1,105 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
-import { createClient, type Session, type User } from '@supabase/supabase-js'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import type { Session, User } from '@supabase/supabase-js'
+import { supa } from '../lib/supabase'
+import type { UserProfile } from '../types'
+import { AuthCtx } from './auth-ctx'
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL ?? ''
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY ?? ''
-
-export const supa = createClient(
-  SUPABASE_URL || 'http://localhost:54321',
-  SUPABASE_ANON_KEY || 'missing-anon-key'
-)
-
-export type Role = 'admin' | 'student'
-
-export type UserProfile = {
-  id: string
-  email: string
-  role: Role
-  name: string | null
-  created_at: string
+function hasInviteOrRecoveryHash(): boolean {
+  if (typeof window === 'undefined') return false
+  const hash = window.location.hash
+  const search = window.location.search
+  return (
+    hash.includes('type=recovery') ||
+    hash.includes('type=invite') ||
+    search.includes('type=recovery') ||
+    search.includes('type=invite')
+  )
 }
-
-export type LeaderboardRow = {
-  id: string
-  name: string | null
-  total_xp: number
-  weekly_xp: number
-  solved_problems: number
-  completed_topics: number
-}
-
-type AuthState = {
-  user: User | null
-  session: Session | null
-  profile: UserProfile | null
-  loading: boolean
-  isAdmin: boolean
-}
-
-const AuthCtx = createContext<AuthState>({
-  user: null,
-  session: null,
-  profile: null,
-  loading: true,
-  isAdmin: false,
-})
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<AuthState>({
-    user: null,
-    session: null,
-    profile: null,
-    loading: true,
-    isAdmin: false,
-  })
+  const [user, setUser] = useState<User | null>(null)
+  const [session, setSession] = useState<Session | null>(null)
+  const [profile, setProfile] = useState<UserProfile | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [recoveryMode, setRecoveryMode] = useState<boolean>(() => hasInviteOrRecoveryHash())
 
-  async function loadProfile(userId: string) {
+  const loadProfile = useCallback(async (userId: string) => {
     const { data } = await supa
       .from('profiles')
       .select('id, email, role, name, created_at')
       .eq('id', userId)
-      .single()
-    const profile = (data as UserProfile) ?? null
-    setState((s) => ({
-      ...s,
-      profile,
-      isAdmin: profile?.role === 'admin',
-    }))
-  }
+      .maybeSingle()
+    setProfile((data as UserProfile | null) ?? null)
+  }, [])
+
+  const refreshProfile = useCallback(async () => {
+    if (user) {
+      await loadProfile(user.id)
+    }
+  }, [user, loadProfile])
+
+  const clearRecoveryMode = useCallback(() => {
+    setRecoveryMode(false)
+  }, [])
+
+  const signOut = useCallback(async () => {
+    await supa.auth.signOut()
+    setProfile(null)
+    setUser(null)
+    setSession(null)
+    setRecoveryMode(false)
+  }, [])
 
   useEffect(() => {
     let mounted = true
 
-    supa.auth.getSession().then(({ data }) => {
+    supa.auth.getSession().then(async ({ data }) => {
       if (!mounted) return
-      const session = data.session
-      setState((s) => ({ ...s, session, user: session?.user ?? null, loading: false }))
-      if (session?.user) void loadProfile(session.user.id)
+      const activeSession = data.session
+      setSession(activeSession)
+      setUser(activeSession?.user ?? null)
+      if (activeSession?.user) {
+        await loadProfile(activeSession.user.id)
+      }
+      if (mounted) setLoading(false)
     })
 
-    const { data: sub } = supa.auth.onAuthStateChange((_event, session) => {
+    const { data: sub } = supa.auth.onAuthStateChange((event, nextSession) => {
       if (!mounted) return
-      setState((s) => ({
-        ...s,
-        session,
-        user: session?.user ?? null,
-        loading: false,
-        profile: session ? s.profile : null,
-        isAdmin: false,
-      }))
-      if (session?.user) void loadProfile(session.user.id)
+      if (event === 'PASSWORD_RECOVERY') {
+        setRecoveryMode(true)
+      }
+      setSession(nextSession)
+      setUser(nextSession?.user ?? null)
+      if (nextSession?.user) {
+        void loadProfile(nextSession.user.id)
+      } else {
+        setProfile(null)
+      }
+      setLoading(false)
     })
 
     return () => {
       mounted = false
       sub.subscription.unsubscribe()
     }
-  }, [])
+  }, [loadProfile])
 
-  return <AuthCtx.Provider value={state}>{children}</AuthCtx.Provider>
-}
-
-export function useAuth(): AuthState & { signOut: () => Promise<void> } {
-  const ctx = useContext(AuthCtx)
-  return {
-    ...ctx,
-    signOut: async () => {
-      await supa.auth.signOut()
-    },
-  }
+  return (
+    <AuthCtx.Provider
+      value={{
+        user,
+        session,
+        profile,
+        loading,
+        isAdmin: profile?.role === 'admin',
+        recoveryMode,
+        refreshProfile,
+        clearRecoveryMode,
+        signOut,
+      }}
+    >
+      {children}
+    </AuthCtx.Provider>
+  )
 }

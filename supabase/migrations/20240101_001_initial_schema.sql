@@ -1,5 +1,5 @@
 -- C Study Hub — Initial Schema (schema only, ZERO synthetic data)
--- Creates: tables, constraints, indexes, functions, triggers, RLS policies.
+-- Creates: tables, constraints, indexes, functions, triggers, views, RLS policies.
 -- Inserts NO application records. Admin + students onboard via real emails.
 
 -- ============================================================
@@ -13,10 +13,25 @@ create table if not exists public.profiles (
   created_at timestamptz not null default now()
 );
 
-comment on table public.profiles is 'The seven members. Role assigned via admin-only path, never self-service.';
+comment on table public.profiles is 'Registered members. Role assigned via secure admin setup only, never self-service.';
 
 -- ============================================================
--- 2. daily_topics
+-- 2. invitations (admin-managed invite roster)
+-- ============================================================
+create table if not exists public.invitations (
+  id uuid primary key default gen_random_uuid(),
+  email text not null,
+  name text,
+  invited_by uuid not null references public.profiles (id) on delete cascade,
+  status text not null default 'pending' check (status in ('pending', 'accepted')),
+  created_at timestamptz not null default now(),
+  accepted_at timestamptz
+);
+
+create unique index if not exists idx_invitations_email_lower on public.invitations (lower(email));
+
+-- ============================================================
+-- 3. daily_topics
 -- ============================================================
 create table if not exists public.daily_topics (
   id uuid primary key default gen_random_uuid(),
@@ -36,7 +51,7 @@ create table if not exists public.daily_topics (
 );
 
 -- ============================================================
--- 3. topic_resources
+-- 4. topic_resources
 -- ============================================================
 create table if not exists public.topic_resources (
   id uuid primary key default gen_random_uuid(),
@@ -49,7 +64,7 @@ create table if not exists public.topic_resources (
 );
 
 -- ============================================================
--- 4. practice_problems
+-- 5. practice_problems
 -- ============================================================
 create table if not exists public.practice_problems (
   id uuid primary key default gen_random_uuid(),
@@ -65,7 +80,7 @@ create table if not exists public.practice_problems (
 );
 
 -- ============================================================
--- 5. problem_progress
+-- 6. problem_progress
 -- ============================================================
 create table if not exists public.problem_progress (
   id uuid primary key default gen_random_uuid(),
@@ -80,7 +95,7 @@ create table if not exists public.problem_progress (
 );
 
 -- ============================================================
--- 6. topic_progress
+-- 7. topic_progress
 -- ============================================================
 create table if not exists public.topic_progress (
   id uuid primary key default gen_random_uuid(),
@@ -93,7 +108,7 @@ create table if not exists public.topic_progress (
 );
 
 -- ============================================================
--- 7. xp_transactions — the single source of truth for XP
+-- 8. xp_transactions — single source of truth for XP
 -- ============================================================
 create table if not exists public.xp_transactions (
   id uuid primary key default gen_random_uuid(),
@@ -103,9 +118,13 @@ create table if not exists public.xp_transactions (
   problem_id uuid references public.practice_problems (id) on delete set null,
   topic_id uuid references public.daily_topics (id) on delete set null,
   created_at timestamptz not null default now(),
-  -- Duplicate-reward guard: one XP row per problem per student
   unique (problem_id, student_id),
-  check ((problem_id is not null) <> (topic_id is not null))
+  unique (topic_id, student_id),
+  check (
+    (reason = 'problem_solved' and problem_id is not null and topic_id is null)
+    or (reason = 'topic_completed' and topic_id is not null and problem_id is null)
+    or (reason = 'weekly_challenge' and problem_id is null and topic_id is null)
+  )
 );
 
 -- ============================================================
@@ -117,7 +136,7 @@ create index if not exists idx_problems_topic on public.practice_problems (topic
 create index if not exists idx_pp_student on public.problem_progress (student_id);
 create index if not exists idx_pp_problem on public.problem_progress (problem_id);
 create index if not exists idx_tp_student on public.topic_progress (student_id);
-create index if not exists idx_xp_student on public.xp_transactions (student_id, created_at);
+create index if not exists idx_xp_student on public.xp_transactions (student_id, created_at desc);
 
 -- ============================================================
 -- updated_at triggers
@@ -143,16 +162,31 @@ create trigger trg_pp_updated before update on public.problem_progress
 
 -- ============================================================
 -- Secure profile creation: every new auth user gets a STUDENT profile.
--- Never 'admin' — promotion happens only via service role / admin SQL.
+-- Never 'admin' — promotion happens only via Supabase SQL Editor / service role.
+-- Also marks matching invitation as accepted if present.
 -- ============================================================
 create or replace function public.handle_new_user()
 returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
   insert into public.profiles (id, email, role, name)
-  values (new.id, coalesce(new.email, ''), 'student',
-          coalesce(new.raw_user_meta_data ->> 'name', split_part(coalesce(new.email, ''), '@', 1)))
+  values (
+    new.id,
+    coalesce(new.email, ''),
+    'student',
+    coalesce(
+      nullif(trim(new.raw_user_meta_data ->> 'name'), ''),
+      (select nullif(trim(i.name), '') from public.invitations i where lower(i.email) = lower(coalesce(new.email, '')) limit 1),
+      split_part(coalesce(new.email, ''), '@', 1)
+    )
+  )
   on conflict (id) do nothing;
+
+  update public.invitations
+  set status = 'accepted',
+      accepted_at = coalesce(accepted_at, now())
+  where lower(email) = lower(coalesce(new.email, ''));
+
   return new;
 end $$;
 
@@ -161,52 +195,91 @@ create trigger on_auth_user_created after insert on auth.users
   for each row execute function public.handle_new_user();
 
 -- ============================================================
--- Derived views (server-side truth for dashboards/leaderboards)
+-- Derived views (server-side truth, no Cartesian joins)
 -- ============================================================
 create or replace view public.student_leaderboard as
+with xp_agg as (
+  select
+    student_id,
+    coalesce(sum(amount), 0)::int as total_xp,
+    coalesce(
+      sum(amount) filter (
+        where created_at >= (date_trunc('week', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata')
+      ),
+      0
+    )::int as weekly_xp,
+    max(created_at) as last_xp_at
+  from public.xp_transactions
+  group by student_id
+),
+pp_agg as (
+  select
+    student_id,
+    count(*) filter (where solved)::int as solved_problems,
+    max(solved_at) as last_solved_at
+  from public.problem_progress
+  group by student_id
+),
+tp_agg as (
+  select
+    student_id,
+    count(*) filter (where completed)::int as completed_topics,
+    max(completed_at) as last_topic_at
+  from public.topic_progress
+  group by student_id
+)
 select
   p.id,
   p.name,
-  coalesce(sum(t.amount), 0)::int as total_xp,
-  coalesce(sum(t.amount) filter (where t.created_at >= date_trunc('week', now() at time zone 'Asia/Kolkata')), 0)::int as weekly_xp,
-  count(distinct pp.problem_id) filter (where pp.solved) as solved_problems,
-  count(distinct tp.topic_id) filter (where tp.completed) as completed_topics
+  coalesce(x.total_xp, 0) as total_xp,
+  coalesce(x.weekly_xp, 0) as weekly_xp,
+  coalesce(pp.solved_problems, 0) as solved_problems,
+  coalesce(tp.completed_topics, 0) as completed_topics,
+  greatest(x.last_xp_at, pp.last_solved_at, tp.last_topic_at) as last_activity
 from public.profiles p
-left join public.xp_transactions t on t.student_id = p.id
-left join public.problem_progress pp on pp.student_id = p.id
-left join public.topic_progress tp on tp.student_id = p.id
-where p.role = 'student'
-group by p.id, p.name;
+left join xp_agg x on x.student_id = p.id
+left join pp_agg pp on pp.student_id = p.id
+left join tp_agg tp on tp.student_id = p.id
+where p.role = 'student';
 
 -- Daily streak per student (Asia/Kolkata): consecutive days with XP activity ending today or yesterday.
 create or replace view public.student_streaks as
-select student_id,
+with active_days as (
+  select distinct
+    student_id,
+    (created_at at time zone 'Asia/Kolkata')::date as d
+  from public.xp_transactions
+),
+latest_day as (
+  select
+    student_id,
+    max(d) as max_d
+  from active_days
+  group by student_id
+  having max(d) >= ((now() at time zone 'Asia/Kolkata')::date - 1)
+),
+numbered as (
+  select
+    a.student_id,
+    a.d,
+    l.max_d,
+    (l.max_d - a.d) as days_ago,
+    (row_number() over (partition by a.student_id order by a.d desc) - 1)::int as rn
+  from active_days a
+  join latest_day l on l.student_id = a.student_id
+)
+select
+  student_id,
   count(*)::int as streak
-from (
-  select student_id, d,
-    d - (row_number() over (partition by student_id order by d desc))::int as grp
-  from (
-    select distinct student_id,
-      (created_at at time zone 'Asia/Kolkata')::date as d
-    from public.xp_transactions
-  ) days
-) grouped
-where grp = (select max(grp2) from (
-    select student_id s2, d,
-      d - (row_number() over (partition by student_id order by d desc))::int as grp2
-    from (
-      select distinct student_id,
-        (created_at at time zone 'Asia/Kolkata')::date as d
-      from public.xp_transactions
-    ) days2
-  ) g where g.s2 = grouped.student_id
-) x
+from numbered
+where days_ago = rn
 group by student_id;
 
 -- ============================================================
 -- Row Level Security
 -- ============================================================
 alter table public.profiles enable row level security;
+alter table public.invitations enable row level security;
 alter table public.daily_topics enable row level security;
 alter table public.topic_resources enable row level security;
 alter table public.practice_problems enable row level security;
@@ -214,7 +287,6 @@ alter table public.problem_progress enable row level security;
 alter table public.topic_progress enable row level security;
 alter table public.xp_transactions enable row level security;
 
--- Helper: is the current user the admin?
 create or replace function public.is_admin()
 returns boolean language sql stable security definer set search_path = public as $$
   select exists (select 1 from public.profiles where id = auth.uid() and role = 'admin')
@@ -227,8 +299,13 @@ create policy "profiles: read all authenticated" on public.profiles
 
 drop policy if exists "profiles: insert self only" on public.profiles;
 create policy "profiles: insert self only" on public.profiles
-  for insert to authenticated with check (id = auth.uid());
--- No update/delete policy: role can never be changed client-side.
+  for insert to authenticated with check (id = auth.uid() and role = 'student');
+-- No direct update/delete policy: role can never be changed client-side. Name updates go via update_my_name().
+
+-- invitations: admin only
+drop policy if exists "invitations: admin all" on public.invitations;
+create policy "invitations: admin all" on public.invitations
+  for all to authenticated using (public.is_admin()) with check (public.is_admin());
 
 -- daily_topics: students read published; admin full control
 drop policy if exists "topics: students read published" on public.daily_topics;
@@ -263,18 +340,17 @@ drop policy if exists "problems: admin write" on public.practice_problems;
 create policy "problems: admin write" on public.practice_problems
   for all to authenticated using (public.is_admin()) with check (public.is_admin());
 
--- problem_progress: students read/update ONLY own rows; insert via RPC only.
--- No insert/update policy granting raw XP: solved+XP go through award_problem_xp().
+-- problem_progress: read own or admin; writes via RPC only
 drop policy if exists "pp: read own" on public.problem_progress;
 create policy "pp: read own" on public.problem_progress
   for select to authenticated using (student_id = auth.uid() or public.is_admin());
 
--- topic_progress
+-- topic_progress: read own or admin; writes via RPC only
 drop policy if exists "tp: read own" on public.topic_progress;
 create policy "tp: read own" on public.topic_progress
   for select to authenticated using (student_id = auth.uid() or public.is_admin());
 
--- xp_transactions: read own or admin. NO client writes — RPC only.
+-- xp_transactions: read own or admin; writes via RPC only
 drop policy if exists "xp: read own" on public.xp_transactions;
 create policy "xp: read own" on public.xp_transactions
   for select to authenticated using (student_id = auth.uid() or public.is_admin());
